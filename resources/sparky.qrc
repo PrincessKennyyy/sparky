@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="web/map.html">web/map.html</file>
+    </qresource>
+</RCC>

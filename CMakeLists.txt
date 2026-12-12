@@ -13,12 +13,20 @@ find_package(
 
 qt_standard_project_setup()
 
+# Обработка Qt Resource Collection файлов (.qrc)
+set(CMAKE_AUTORCC ON)
+
 qt_add_executable(sparky
     WIN32 MACOSX_BUNDLE
 
     main.cpp
     mainwindow.cpp
     mainwindow.h
+
+    map/skymapwidget.cpp
+    map/skymapwidget.h
+
+    resources/sparky.qrc
 )
 
 target_compile_features(sparky PRIVATE cxx_std_20)
