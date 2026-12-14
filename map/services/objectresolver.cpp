@@ -1,6 +1,7 @@
 #include "objectresolver.h"
 
 #include <QDebug>
+#include <QList>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -70,8 +71,6 @@ QList<QStringList> parseCsvRows(QByteArray data)
 {
     QString text = QString::fromUtf8(data);
 
-    // Remove UTF-8 BOM.
-
     if (text.startsWith(QChar(0xFEFF))) {
         text.remove(0, 1);
     }
@@ -90,8 +89,6 @@ QList<QStringList> parseCsvRows(QByteArray data)
         if (insideQuotes) {
 
             if (ch == QLatin1Char('"')) {
-
-                // Escaped quotation mark.
 
                 if (i + 1 < text.size() &&
                     text.at(i + 1) == QLatin1Char('"')) {
@@ -138,8 +135,6 @@ QList<QStringList> parseCsvRows(QByteArray data)
         }
     }
 
-    // Last row if the file has no trailing newline.
-
     if (!cell.isEmpty() || !row.isEmpty()) {
 
         row.append(cell.trimmed());
@@ -168,6 +163,82 @@ int findColumn(
         );
 }
 
+// -------------------------------------------------
+// Retrieve a CSV field safely
+// -------------------------------------------------
+
+QString csvField(
+    const QStringList &fields,
+    int column
+    )
+{
+    if (column < 0 || column >= fields.size()) {
+        return QString();
+    }
+
+    const QString value =
+        fields.at(column).trimmed();
+
+    if (value.isEmpty() ||
+        value == QStringLiteral("--") ||
+        value == QStringLiteral("null")) {
+
+        return QString();
+    }
+
+    return value;
+}
+
+// -------------------------------------------------
+// Parse an optional numeric field
+// -------------------------------------------------
+
+bool parseOptionalDouble(
+    const QStringList &fields,
+    int column,
+    double &value
+    )
+{
+    const QString text =
+        csvField(fields, column);
+
+    if (text.isEmpty()) {
+        return false;
+    }
+
+    bool ok = false;
+
+    const double parsed =
+        text.toDouble(&ok);
+
+    if (!ok || !std::isfinite(parsed)) {
+        return false;
+    }
+
+    value = parsed;
+
+    return true;
+}
+
+// -------------------------------------------------
+// Escape an ADQL string literal
+// -------------------------------------------------
+
+QString escapeAdqlString(const QString &value)
+{
+    QString escaped = value;
+
+    // SQL/ADQL string literals escape single quotes
+    // by doubling them.
+
+    escaped.replace(
+        QStringLiteral("'"),
+        QStringLiteral("''")
+        );
+
+    return escaped;
+}
+
 } // namespace
 
 
@@ -192,17 +263,15 @@ ObjectResolver::ObjectResolver(QObject *parent)
         "QList<SimbadObject>"
         );
 
+    qRegisterMetaType<SimbadObjectDetails>(
+        "SimbadObjectDetails"
+        );
+
     // -------------------------------------------------
-    // SIMBAD TAP servers
+    // SIMBAD TAP mirrors
     // -------------------------------------------------
 
-    // The order matches Aladin Lite 3.9.4 SIMBAD Pointer.
-    //
-    // 1. IDIA South Africa
-    // 2. CfA Harvard
-    // 3. CDS Strasbourg
-    //
-    // All mirrors are retained.
+    // The order follows Aladin Lite 3.9.4 Pointer.
 
     m_mirrors = {
 
@@ -222,7 +291,7 @@ ObjectResolver::ObjectResolver(QObject *parent)
 
 
 // -------------------------------------------------
-// Start object lookup
+// Start primary-object lookup
 // -------------------------------------------------
 
 void ObjectResolver::resolve(
@@ -253,7 +322,7 @@ void ObjectResolver::resolve(
     }
 
     // -------------------------------------------------
-    // Validate field of view
+    // Validate FOV
     // -------------------------------------------------
 
     if (!std::isfinite(fovWidth) ||
@@ -269,7 +338,7 @@ void ObjectResolver::resolve(
     }
 
     // -------------------------------------------------
-    // Validate view dimensions
+    // Validate viewport dimensions
     // -------------------------------------------------
 
     if (viewWidth <= 0 || viewHeight <= 0) {
@@ -282,17 +351,8 @@ void ObjectResolver::resolve(
     }
 
     // -------------------------------------------------
-    // Calculate the SIMBAD Pointer search radius
+    // Calculate Pointer-compatible search radius
     // -------------------------------------------------
-
-    // Aladin Lite 3.9.4:
-    //
-    // queryRadius = min(1, 15 * view.fov / view.largestDim)
-    //
-    // view.fov is the angular size along the larger
-    // dimension of the view.
-    //
-    // largestDim is the larger pixel dimension.
 
     const double largestFov =
         std::max(fovWidth, fovHeight);
@@ -318,14 +378,37 @@ void ObjectResolver::resolve(
     }
 
     // -------------------------------------------------
-    // Cancel previous request
+    // Cancel previous primary request
     // -------------------------------------------------
 
     if (m_activeReply) {
 
-        QNetworkReply *previousReply = m_activeReply;
+        QNetworkReply *previousReply =
+            m_activeReply;
 
         m_activeReply = nullptr;
+
+        disconnect(
+            previousReply,
+            nullptr,
+            this,
+            nullptr
+            );
+
+        previousReply->abort();
+        previousReply->deleteLater();
+    }
+
+    // -------------------------------------------------
+    // Cancel previous details request
+    // -------------------------------------------------
+
+    if (m_detailsReply) {
+
+        QNetworkReply *previousReply =
+            m_detailsReply;
+
+        m_detailsReply = nullptr;
 
         disconnect(
             previousReply,
@@ -348,9 +431,7 @@ void ObjectResolver::resolve(
     m_requestedDec = dec;
 
     m_lastError.clear();
-
-    const double radiusArcmin =
-        m_searchRadiusDegrees * 60.0;
+    m_lastDetailsError.clear();
 
     qInfo() << "SIMBAD lookup started:"
             << "RA =" << ra
@@ -359,8 +440,7 @@ void ObjectResolver::resolve(
             << "FOV height =" << fovHeight
             << "View size =" << viewWidth << "x" << viewHeight
             << "Search radius =" << m_searchRadiusDegrees
-            << "deg"
-            << "(" << radiusArcmin << "arcmin )";
+            << "deg";
 
     emit lookupStarted(
         ra,
@@ -373,7 +453,7 @@ void ObjectResolver::resolve(
 
 
 // -------------------------------------------------
-// Send TAP request to the selected mirror
+// Primary-object request
 // -------------------------------------------------
 
 void ObjectResolver::requestFromMirror(
@@ -386,7 +466,7 @@ void ObjectResolver::requestFromMirror(
     }
 
     // -------------------------------------------------
-    // All mirrors have been checked
+    // All mirrors exhausted
     // -------------------------------------------------
 
     if (mirrorIndex >= m_mirrors.size()) {
@@ -409,22 +489,8 @@ void ObjectResolver::requestFromMirror(
         m_mirrors.at(mirrorIndex);
 
     // -------------------------------------------------
-    // ADQL query
+    // Fast ADQL query
     // -------------------------------------------------
-
-    // This query reproduces the SIMBAD Pointer search:
-    //
-    // - TOP 1
-    // - main_id
-    // - ra
-    // - dec
-    // - nbref
-    // - otype
-    // - B magnitude
-    // - order by nbref DESC
-    //
-    // The search radius is calculated from the current
-    // Aladin viewport dimensions and FOV.
 
     const QString query = QStringLiteral(R"ADQL(
         SELECT TOP 1
@@ -453,7 +519,7 @@ void ObjectResolver::requestFromMirror(
                               .arg(QString::number(m_searchRadiusDegrees, 'f', 12));
 
     // -------------------------------------------------
-    // TAP request parameters
+    // TAP request
     // -------------------------------------------------
 
     QUrlQuery form;
@@ -492,10 +558,7 @@ void ObjectResolver::requestFromMirror(
         QStringLiteral("application/x-www-form-urlencoded")
         );
 
-    request.setRawHeader(
-        "Accept",
-        "text/csv"
-        );
+    request.setRawHeader("Accept", "text/csv");
 
     request.setRawHeader(
         "User-Agent",
@@ -529,7 +592,7 @@ void ObjectResolver::requestFromMirror(
 
 
 // -------------------------------------------------
-// Handle TAP response
+// Handle primary-object response
 // -------------------------------------------------
 
 void ObjectResolver::handleReply(
@@ -538,10 +601,6 @@ void ObjectResolver::handleReply(
     int mirrorIndex
     )
 {
-    // -------------------------------------------------
-    // Ignore outdated responses
-    // -------------------------------------------------
-
     if (requestId != m_requestId) {
 
         reply->deleteLater();
@@ -551,10 +610,6 @@ void ObjectResolver::handleReply(
     if (m_activeReply == reply) {
         m_activeReply = nullptr;
     }
-
-    // -------------------------------------------------
-    // Read HTTP response information
-    // -------------------------------------------------
 
     const int httpStatus =
         reply->attribute(
@@ -600,13 +655,6 @@ void ObjectResolver::handleReply(
                    << "HTTP:" << httpStatus
                    << "Error:" << errorString;
 
-        if (!responseText.isEmpty()) {
-
-            qWarning().noquote()
-            << "SIMBAD response body:"
-            << responseText.left(3000);
-        }
-
         requestFromMirror(
             requestId,
             mirrorIndex + 1
@@ -616,7 +664,7 @@ void ObjectResolver::handleReply(
     }
 
     // -------------------------------------------------
-    // Parse CSV response
+    // Parse CSV
     // -------------------------------------------------
 
     const QList<QStringList> rows =
@@ -629,10 +677,6 @@ void ObjectResolver::handleReply(
 
         qWarning() << "SIMBAD returned an empty response.";
 
-        qWarning().noquote()
-            << "Response body:"
-            << responseText.left(3000);
-
         requestFromMirror(
             requestId,
             mirrorIndex + 1
@@ -642,10 +686,6 @@ void ObjectResolver::handleReply(
     }
 
     const QStringList header = rows.first();
-
-    // -------------------------------------------------
-    // Find result columns
-    // -------------------------------------------------
 
     const int nameColumn =
         findColumn(header, QStringLiteral("main_id"));
@@ -669,9 +709,6 @@ void ObjectResolver::handleReply(
     // Validate required columns
     // -------------------------------------------------
 
-    // B is optional in the response parser.
-    // The main object can still be displayed without it.
-
     if (nameColumn < 0 ||
         raColumn < 0 ||
         decColumn < 0 ||
@@ -684,10 +721,6 @@ void ObjectResolver::handleReply(
         qWarning() << "Unexpected SIMBAD CSV format:"
                    << header;
 
-        qWarning().noquote()
-            << "Response body:"
-            << responseText.left(3000);
-
         requestFromMirror(
             requestId,
             mirrorIndex + 1
@@ -697,11 +730,8 @@ void ObjectResolver::handleReply(
     }
 
     // -------------------------------------------------
-    // A valid response with no rows means no match
+    // No match
     // -------------------------------------------------
-
-    // This is a successful search result, not a server
-    // failure. Do not repeat the same query on other mirrors.
 
     if (rows.size() < 2) {
 
@@ -717,11 +747,8 @@ void ObjectResolver::handleReply(
         return;
     }
 
-    // -------------------------------------------------
-    // Parse the primary object
-    // -------------------------------------------------
-
-    const QStringList &fields = rows.at(1);
+    const QStringList &fields =
+        rows.at(1);
 
     const int maxRequiredColumn =
         std::max(
@@ -739,8 +766,6 @@ void ObjectResolver::handleReply(
         m_lastError =
             source + QStringLiteral(": incomplete object record");
 
-        qWarning() << "SIMBAD returned an incomplete object record.";
-
         requestFromMirror(
             requestId,
             mirrorIndex + 1
@@ -754,10 +779,6 @@ void ObjectResolver::handleReply(
     object.mainId =
         fields.at(nameColumn).trimmed();
 
-    // -------------------------------------------------
-    // Coordinates
-    // -------------------------------------------------
-
     bool raOk = false;
     bool decOk = false;
 
@@ -766,10 +787,6 @@ void ObjectResolver::handleReply(
 
     object.dec =
         fields.at(decColumn).toDouble(&decOk);
-
-    // -------------------------------------------------
-    // Bibliographic reference count
-    // -------------------------------------------------
 
     bool referencesOk = false;
 
@@ -780,10 +797,6 @@ void ObjectResolver::handleReply(
     if (!referencesOk) {
         object.referenceCount = 0;
     }
-
-    // -------------------------------------------------
-    // Object type
-    // -------------------------------------------------
 
     object.objectType =
         fields.at(typeColumn).trimmed();
@@ -804,8 +817,6 @@ void ObjectResolver::handleReply(
 
         m_lastError =
             source + QStringLiteral(": invalid object data");
-
-        qWarning() << "SIMBAD returned invalid object coordinates.";
 
         requestFromMirror(
             requestId,
@@ -833,13 +844,6 @@ void ObjectResolver::handleReply(
         }
     }
 
-    // V magnitude is not requested by the fast query.
-    // The corresponding structure fields remain unset.
-
-    // -------------------------------------------------
-    // Angular separation
-    // -------------------------------------------------
-
     object.angularSeparationArcsec =
         angularDistanceDegrees(
             m_requestedRa,
@@ -848,14 +852,10 @@ void ObjectResolver::handleReply(
             object.dec
             ) * 3600.0;
 
-    // -------------------------------------------------
-    // Source server
-    // -------------------------------------------------
-
     object.source = source;
 
     // -------------------------------------------------
-    // Diagnostic output
+    // Display primary object immediately
     // -------------------------------------------------
 
     qInfo() << "SIMBAD primary object found:"
@@ -877,10 +877,6 @@ void ObjectResolver::handleReply(
     qInfo() << "SIMBAD server:"
             << source;
 
-    // -------------------------------------------------
-    // Send result to the application
-    // -------------------------------------------------
-
     emit objectFound(
         object.mainId,
         object.ra,
@@ -889,8 +885,697 @@ void ObjectResolver::handleReply(
         object.source
         );
 
-    QList<SimbadObject> objects;
-    objects.append(object);
+    emit objectsFound({object});
 
-    emit objectsFound(objects);
+    // -------------------------------------------------
+    // Start independent details request
+    // -------------------------------------------------
+
+    qInfo() << "SIMBAD details lookup started for:"
+            << object.mainId;
+
+    emit detailsLookupStarted(object.mainId);
+
+    requestDetailsFromMirror(
+        requestId,
+        object.mainId,
+        mirrorIndex,
+        m_mirrors.size()
+        );
+}
+
+
+// =================================================
+// Extended object information
+// =================================================
+
+
+// -------------------------------------------------
+// Start details request using the primary server
+// -------------------------------------------------
+
+void ObjectResolver::requestDetailsFromMirror(
+    quint64 requestId,
+    const QString &mainId,
+    int mirrorIndex,
+    int attemptsRemaining
+    )
+{
+    if (requestId != m_requestId) {
+        return;
+    }
+
+    if (attemptsRemaining <= 0) {
+
+        emit objectDetailsFailed(
+            mainId,
+            m_lastDetailsError.isEmpty()
+                ? QStringLiteral(
+                      "Extended SIMBAD information is unavailable."
+                      )
+                : m_lastDetailsError
+            );
+
+        qWarning() << "SIMBAD details lookup failed:"
+                   << m_lastDetailsError;
+
+        return;
+    }
+
+    const QString endpoint =
+        m_mirrors.at(mirrorIndex);
+
+    // -------------------------------------------------
+    // Escape the returned SIMBAD identifier
+    // -------------------------------------------------
+
+    const QString safeMainId =
+        escapeAdqlString(mainId);
+
+    // -------------------------------------------------
+    // Extended ADQL query
+    // -------------------------------------------------
+
+    const QString query = QStringLiteral(R"ADQL(
+        SELECT TOP 1
+            basic.main_id AS main_id,
+            basic.ra AS ra,
+            basic.dec AS dec,
+            basic.otype AS otype,
+            basic.nbref AS nbref,
+
+            basic.sp_type AS spectral_type,
+            basic.morph_type AS morphological_type,
+
+            basic.plx_value AS parallax_mas,
+            basic.plx_err AS parallax_error_mas,
+
+            basic.pmra AS pm_ra_mas_year,
+            basic.pmdec AS pm_dec_mas_year,
+
+            basic.rvz_type AS velocity_type,
+            basic.rvz_radvel AS radial_velocity_km_s,
+            basic.rvz_redshift AS redshift,
+
+            basic.galdim_majaxis AS major_axis_arcmin,
+            basic.galdim_minaxis AS minor_axis_arcmin,
+            basic.galdim_angle AS position_angle_deg,
+
+            basic.coo_bibcode AS coordinate_reference,
+            basic.plx_bibcode AS parallax_reference,
+            basic.pm_bibcode AS proper_motion_reference,
+            basic.rvz_bibcode AS velocity_reference,
+            basic.sp_bibcode AS spectral_type_reference,
+            basic.morph_bibcode AS morphology_reference,
+            basic.galdim_bibcode AS dimensions_reference,
+
+            allfluxes.U AS mag_U,
+            allfluxes.B AS mag_B,
+            allfluxes.V AS mag_V,
+            allfluxes.I AS mag_I,
+            allfluxes.J AS mag_J,
+            allfluxes.H AS mag_H,
+            allfluxes.K AS mag_K
+
+        FROM basic
+
+        LEFT OUTER JOIN allfluxes
+            ON basic.oid = allfluxes.oidref
+
+        WHERE basic.main_id = '%1'
+    )ADQL")
+                              .arg(safeMainId);
+
+    // -------------------------------------------------
+    // TAP request parameters
+    // -------------------------------------------------
+
+    QUrlQuery form;
+
+    form.addQueryItem(
+        QStringLiteral("REQUEST"),
+        QStringLiteral("doQuery")
+        );
+
+    form.addQueryItem(
+        QStringLiteral("LANG"),
+        QStringLiteral("ADQL")
+        );
+
+    form.addQueryItem(
+        QStringLiteral("FORMAT"),
+        QStringLiteral("csv")
+        );
+
+    form.addQueryItem(
+        QStringLiteral("QUERY"),
+        query
+        );
+
+    const QByteArray postData =
+        form.toString(QUrl::FullyEncoded).toUtf8();
+
+    // -------------------------------------------------
+    // HTTP request
+    // -------------------------------------------------
+
+    QNetworkRequest request{QUrl(endpoint)};
+
+    request.setHeader(
+        QNetworkRequest::ContentTypeHeader,
+        QStringLiteral("application/x-www-form-urlencoded")
+        );
+
+    request.setRawHeader("Accept", "text/csv");
+
+    request.setRawHeader(
+        "User-Agent",
+        "Sparky astronomical desktop application"
+        );
+
+    request.setTransferTimeout(REQUEST_TIMEOUT_MS);
+
+    qInfo() << "Sending SIMBAD details request to:"
+            << QUrl(endpoint).host();
+
+    QNetworkReply *reply =
+        m_networkManager->post(request, postData);
+
+    m_detailsReply = reply;
+
+    connect(
+        reply,
+        &QNetworkReply::finished,
+        this,
+        [this,
+         reply,
+         requestId,
+         mainId,
+         mirrorIndex,
+         attemptsRemaining]() {
+
+            handleDetailsReply(
+                reply,
+                requestId,
+                mainId,
+                mirrorIndex,
+                attemptsRemaining
+                );
+        }
+        );
+}
+
+
+// -------------------------------------------------
+// Handle extended-information response
+// -------------------------------------------------
+
+void ObjectResolver::handleDetailsReply(
+    QNetworkReply *reply,
+    quint64 requestId,
+    const QString &mainId,
+    int mirrorIndex,
+    int attemptsRemaining
+    )
+{
+    if (requestId != m_requestId) {
+
+        reply->deleteLater();
+        return;
+    }
+
+    if (m_detailsReply == reply) {
+        m_detailsReply = nullptr;
+    }
+
+    const int httpStatus =
+        reply->attribute(
+                 QNetworkRequest::HttpStatusCodeAttribute
+                 ).toInt();
+
+    const QNetworkReply::NetworkError networkError =
+        reply->error();
+
+    const QString errorString =
+        reply->errorString();
+
+    QByteArray response;
+
+    if (reply->isOpen() && reply->isReadable()) {
+        response = reply->readAll();
+    }
+
+    const QString responseText =
+        QString::fromUtf8(response).trimmed();
+
+    const QString source =
+        QUrl(m_mirrors.at(mirrorIndex)).host();
+
+    reply->deleteLater();
+
+    // -------------------------------------------------
+    // HTTP/network errors
+    // -------------------------------------------------
+
+    if (networkError != QNetworkReply::NoError ||
+        httpStatus < 200 ||
+        httpStatus >= 300) {
+
+        m_lastDetailsError =
+            QString("%1: HTTP %2, %3")
+                .arg(source)
+                .arg(httpStatus)
+                .arg(errorString);
+
+        qWarning() << "SIMBAD details request failed:"
+                   << source
+                   << "HTTP:" << httpStatus
+                   << "Error:" << errorString;
+
+        const int nextMirror =
+            (mirrorIndex + 1) % m_mirrors.size();
+
+        requestDetailsFromMirror(
+            requestId,
+            mainId,
+            nextMirror,
+            attemptsRemaining - 1
+            );
+
+        return;
+    }
+
+    // -------------------------------------------------
+    // Parse CSV
+    // -------------------------------------------------
+
+    const QList<QStringList> rows =
+        parseCsvRows(response);
+
+    if (rows.isEmpty()) {
+
+        m_lastDetailsError =
+            source + QStringLiteral(": empty CSV response");
+
+        const int nextMirror =
+            (mirrorIndex + 1) % m_mirrors.size();
+
+        requestDetailsFromMirror(
+            requestId,
+            mainId,
+            nextMirror,
+            attemptsRemaining - 1
+            );
+
+        return;
+    }
+
+    const QStringList header =
+        rows.first();
+
+    // -------------------------------------------------
+    // Find required columns
+    // -------------------------------------------------
+
+    const int nameColumn =
+        findColumn(header, QStringLiteral("main_id"));
+
+    const int raColumn =
+        findColumn(header, QStringLiteral("ra"));
+
+    const int decColumn =
+        findColumn(header, QStringLiteral("dec"));
+
+    const int typeColumn =
+        findColumn(header, QStringLiteral("otype"));
+
+    // All other fields are optional.
+
+    if (nameColumn < 0 ||
+        raColumn < 0 ||
+        decColumn < 0 ||
+        typeColumn < 0) {
+
+        m_lastDetailsError =
+            source + QStringLiteral(": unexpected details CSV format");
+
+        qWarning() << "Unexpected SIMBAD details columns:"
+                   << header;
+
+        qWarning().noquote()
+            << "SIMBAD details response:"
+            << responseText.left(3000);
+
+        const int nextMirror =
+            (mirrorIndex + 1) % m_mirrors.size();
+
+        requestDetailsFromMirror(
+            requestId,
+            mainId,
+            nextMirror,
+            attemptsRemaining - 1
+            );
+
+        return;
+    }
+
+    // -------------------------------------------------
+    // No record on this mirror
+    // -------------------------------------------------
+
+    if (rows.size() < 2) {
+
+        m_lastDetailsError =
+            source + QStringLiteral(": object not present on this mirror");
+
+        const int nextMirror =
+            (mirrorIndex + 1) % m_mirrors.size();
+
+        requestDetailsFromMirror(
+            requestId,
+            mainId,
+            nextMirror,
+            attemptsRemaining - 1
+            );
+
+        return;
+    }
+
+    const QStringList &fields =
+        rows.at(1);
+
+    if (fields.size() <=
+        std::max(
+            {
+                nameColumn,
+                raColumn,
+                decColumn,
+                typeColumn
+            }
+            )) {
+
+        m_lastDetailsError =
+            source + QStringLiteral(": incomplete details record");
+
+        const int nextMirror =
+            (mirrorIndex + 1) % m_mirrors.size();
+
+        requestDetailsFromMirror(
+            requestId,
+            mainId,
+            nextMirror,
+            attemptsRemaining - 1
+            );
+
+        return;
+    }
+
+    // -------------------------------------------------
+    // Build details object
+    // -------------------------------------------------
+
+    SimbadObjectDetails details;
+
+    details.mainId =
+        csvField(fields, nameColumn);
+
+    bool raOk = false;
+    bool decOk = false;
+
+    details.ra =
+        csvField(fields, raColumn).toDouble(&raOk);
+
+    details.dec =
+        csvField(fields, decColumn).toDouble(&decOk);
+
+    details.objectType =
+        csvField(fields, typeColumn);
+
+    if (details.mainId.isEmpty() ||
+        !raOk ||
+        !decOk ||
+        !std::isfinite(details.ra) ||
+        !std::isfinite(details.dec) ||
+        details.ra < 0.0 ||
+        details.ra > 360.0 ||
+        details.dec < -90.0 ||
+        details.dec > 90.0) {
+
+        m_lastDetailsError =
+            source + QStringLiteral(": invalid details record");
+
+        const int nextMirror =
+            (mirrorIndex + 1) % m_mirrors.size();
+
+        requestDetailsFromMirror(
+            requestId,
+            mainId,
+            nextMirror,
+            attemptsRemaining - 1
+            );
+
+        return;
+    }
+
+    // -------------------------------------------------
+    // Find optional columns
+    // -------------------------------------------------
+
+    auto column = [&header](const QString &name) {
+        return findColumn(header, name);
+    };
+
+    auto stringValue = [&fields, &column](const QString &name) {
+        return csvField(fields, column(name));
+    };
+
+    auto numberValue =
+        [&fields, &column](
+            const QString &name,
+            bool &hasValue
+            ) {
+
+            double value = 0.0;
+
+            hasValue = parseOptionalDouble(
+                fields,
+                column(name),
+                value
+                );
+
+            return value;
+        };
+
+    // -------------------------------------------------
+    // Classification
+    // -------------------------------------------------
+
+    details.spectralType =
+        stringValue(QStringLiteral("spectral_type"));
+
+    details.morphologicalType =
+        stringValue(QStringLiteral("morphological_type"));
+
+    // -------------------------------------------------
+    // Reference count
+    // -------------------------------------------------
+
+    bool referencesOk = false;
+
+    details.referenceCount =
+        stringValue(QStringLiteral("nbref"))
+            .toULongLong(&referencesOk);
+
+    if (!referencesOk) {
+        details.referenceCount = 0;
+    }
+
+    // -------------------------------------------------
+    // Parallax
+    // -------------------------------------------------
+
+    details.parallaxMas =
+        numberValue(
+            QStringLiteral("parallax_mas"),
+            details.hasParallax
+            );
+
+    details.parallaxErrorMas =
+        numberValue(
+            QStringLiteral("parallax_error_mas"),
+            details.hasParallaxError
+            );
+
+    // -------------------------------------------------
+    // Proper motion
+    // -------------------------------------------------
+
+    details.properMotionRa =
+        numberValue(
+            QStringLiteral("pm_ra_mas_year"),
+            details.hasProperMotionRa
+            );
+
+    details.properMotionDec =
+        numberValue(
+            QStringLiteral("pm_dec_mas_year"),
+            details.hasProperMotionDec
+            );
+
+    // -------------------------------------------------
+    // Radial velocity and redshift
+    // -------------------------------------------------
+
+    details.velocityType =
+        stringValue(QStringLiteral("velocity_type"));
+
+    details.radialVelocityKmS =
+        numberValue(
+            QStringLiteral("radial_velocity_km_s"),
+            details.hasRadialVelocity
+            );
+
+    details.redshift =
+        numberValue(
+            QStringLiteral("redshift"),
+            details.hasRedshift
+            );
+
+    // -------------------------------------------------
+    // Angular dimensions
+    // -------------------------------------------------
+
+    details.majorAxisArcmin =
+        numberValue(
+            QStringLiteral("major_axis_arcmin"),
+            details.hasMajorAxis
+            );
+
+    details.minorAxisArcmin =
+        numberValue(
+            QStringLiteral("minor_axis_arcmin"),
+            details.hasMinorAxis
+            );
+
+    details.positionAngleDeg =
+        numberValue(
+            QStringLiteral("position_angle_deg"),
+            details.hasPositionAngle
+            );
+
+    // -------------------------------------------------
+    // Photometry
+    // -------------------------------------------------
+
+    const QStringList bands = {
+        QStringLiteral("U"),
+        QStringLiteral("B"),
+        QStringLiteral("V"),
+        QStringLiteral("I"),
+        QStringLiteral("J"),
+        QStringLiteral("H"),
+        QStringLiteral("K")
+    };
+
+    for (const QString &band : bands) {
+
+        const QString columnName =
+            QStringLiteral("mag_") + band;
+
+        bool hasMagnitude = false;
+
+        const double magnitude =
+            numberValue(columnName, hasMagnitude);
+
+        if (hasMagnitude) {
+            details.magnitudes.insert(
+                band,
+                magnitude
+                );
+        }
+    }
+
+    // -------------------------------------------------
+    // Bibliographic provenance
+    // -------------------------------------------------
+
+    details.coordinateReference =
+        stringValue(QStringLiteral("coordinate_reference"));
+
+    details.parallaxReference =
+        stringValue(QStringLiteral("parallax_reference"));
+
+    details.properMotionReference =
+        stringValue(QStringLiteral("proper_motion_reference"));
+
+    details.velocityReference =
+        stringValue(QStringLiteral("velocity_reference"));
+
+    details.spectralTypeReference =
+        stringValue(QStringLiteral("spectral_type_reference"));
+
+    details.morphologyReference =
+        stringValue(QStringLiteral("morphology_reference"));
+
+    details.dimensionsReference =
+        stringValue(QStringLiteral("dimensions_reference"));
+
+    details.source = source;
+
+    // -------------------------------------------------
+    // Diagnostic output
+    // -------------------------------------------------
+
+    qInfo() << "SIMBAD extended information received:"
+            << details.mainId;
+
+    qInfo() << "Type:"
+            << details.objectType;
+
+    qInfo() << "Spectral type:"
+            << (
+                   details.spectralType.isEmpty()
+                       ? QStringLiteral("N/A")
+                       : details.spectralType
+                   );
+
+    qInfo() << "Morphological type:"
+            << (
+                   details.morphologicalType.isEmpty()
+                       ? QStringLiteral("N/A")
+                       : details.morphologicalType
+                   );
+
+    qInfo() << "Parallax available:"
+            << details.hasParallax
+            << details.parallaxMas
+            << "mas";
+
+    qInfo() << "Proper motion available:"
+            << details.hasProperMotionRa
+            << details.hasProperMotionDec;
+
+    qInfo() << "Radial velocity available:"
+            << details.hasRadialVelocity
+            << details.radialVelocityKmS
+            << "km/s";
+
+    qInfo() << "Redshift available:"
+            << details.hasRedshift
+            << details.redshift;
+
+    qInfo() << "Photometric bands:"
+            << details.magnitudes.keys();
+
+    qInfo() << "Bibliographic references:"
+            << details.referenceCount;
+
+    qInfo() << "Details source:"
+            << details.source;
+
+    // -------------------------------------------------
+    // Send details to the application
+    // -------------------------------------------------
+
+    emit objectDetailsFound(details);
 }
