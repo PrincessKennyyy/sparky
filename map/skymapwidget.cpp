@@ -1,11 +1,12 @@
-
 #include "skymapwidget.h"
+#include "mapbridge.h"
 
-#include <QFile>
-#include <QIODevice>
 #include <QDebug>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWebChannel>
+#include <QWebEnginePage>
+#include <QWebEngineSettings>
 #include <QWebEngineView>
 
 SkyMapWidget::SkyMapWidget(QWidget *parent)
@@ -14,71 +15,151 @@ SkyMapWidget::SkyMapWidget(QWidget *parent)
     setObjectName("skyMapWidget");
     setMinimumSize(400, 400);
 
-    // Создаём WebEngine
+    // -------------------------------------------------
+    // WebEngine
+    // -------------------------------------------------
+
     m_webView = new QWebEngineView(this);
+
     m_webView->setMinimumSize(400, 400);
 
-    // Компоновка
     auto *layout = new QVBoxLayout(this);
+
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
     layout->addWidget(m_webView);
 
     // -------------------------------------------------
-    // Загружаем HTML из встроенных ресурсов Qt
+    // Allow local HTML to access remote resources
     // -------------------------------------------------
 
-    QFile htmlFile(":/web/map.html");
+    m_webView->page()->settings()->setAttribute(
+        QWebEngineSettings::LocalContentCanAccessRemoteUrls,
+        true
+        );
 
-    if (!htmlFile.open(QIODevice::ReadOnly)) {
+    // -------------------------------------------------
+    // Qt WebChannel and MapBridge
+    // -------------------------------------------------
 
-        const QString errorMessage =
-            htmlFile.errorString();
+    m_bridge = new MapBridge(this);
+    m_webChannel = new QWebChannel(this);
 
-        qWarning() << "Failed to open embedded map.html:"
-                   << errorMessage;
+    m_webChannel->registerObject(
+        QStringLiteral("mapBridge"),
+        m_bridge
+        );
 
-        const QString errorHtml = QStringLiteral(R"HTML(
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <style>
-        body {
-            background: #050914;
-            color: #e5e7eb;
-            font-family: Arial, sans-serif;
-            padding: 24px;
+    m_webView->page()->setWebChannel(m_webChannel);
+
+    qDebug() << "WebChannel installed:"
+             << (m_webView->page()->webChannel() == m_webChannel);
+
+    // -------------------------------------------------
+    // Forward WebChannel signals
+    // -------------------------------------------------
+
+    connect(
+        m_bridge,
+        &MapBridge::webChannelReady,
+        this,
+        &SkyMapWidget::webChannelReady
+        );
+
+    connect(
+        m_bridge,
+        &MapBridge::mapInitialized,
+        this,
+        &SkyMapWidget::mapInitialized
+        );
+
+    // -------------------------------------------------
+    // Receive sky position and FOV
+    // -------------------------------------------------
+
+    connect(
+        m_bridge,
+        &MapBridge::skyPositionSelected,
+        this,
+        [this](
+            double ra,
+            double dec,
+            double fovWidth,
+            double fovHeight
+            ) {
+
+            m_lastSelectedRa = ra;
+            m_lastSelectedDec = dec;
+
+            m_lastFovWidth = fovWidth;
+            m_lastFovHeight = fovHeight;
+
+            // Aladin Lite occupies the entire WebEngine view.
+            // Its logical pixel dimensions correspond to the
+            // dimensions used by Aladin's internal view.
+
+            const int viewWidth = m_webView->width();
+            const int viewHeight = m_webView->height();
+
+            qInfo() << "SkyMapWidget stored selection:"
+                    << "RA =" << m_lastSelectedRa
+                    << "Dec =" << m_lastSelectedDec
+                    << "FOV width =" << m_lastFovWidth
+                    << "FOV height =" << m_lastFovHeight
+                    << "Viewport width =" << viewWidth
+                    << "Viewport height =" << viewHeight;
+
+            // Preserve compatibility with existing UI connections.
+
+            emit skyPositionSelected(
+                ra,
+                dec
+                );
+
+            // Send all parameters required for the
+            // scale-dependent SIMBAD search.
+
+            emit skyPositionWithFovSelected(
+                ra,
+                dec,
+                fovWidth,
+                fovHeight,
+                viewWidth,
+                viewHeight
+                );
         }
+        );
 
-        h2 {
-            color: #f87171;
+    // -------------------------------------------------
+    // Catalog object selection
+    // -------------------------------------------------
+
+    connect(
+        m_bridge,
+        &MapBridge::catalogObjectSelected,
+        this,
+        &SkyMapWidget::catalogObjectSelected
+        );
+
+    // -------------------------------------------------
+    // Page loading diagnostics
+    // -------------------------------------------------
+
+    connect(
+        m_webView,
+        &QWebEngineView::loadFinished,
+        this,
+        [](bool success) {
+            qDebug() << "Map HTML loaded:" << success;
         }
-    </style>
-</head>
-<body>
-    <h2>Map resource loading failed</h2>
-    <p>%1</p>
-</body>
-</html>
-)HTML").arg(errorMessage.toHtmlEscaped());
-
-        m_webView->setHtml(errorHtml);
-        return;
-    }
-
-    const QString html =
-        QString::fromUtf8(htmlFile.readAll());
-
-    htmlFile.close();
+        );
 
     // -------------------------------------------------
-    // Загружаем HTML с базовым URL CDN
+    // Load HTML from Qt Resources
     // -------------------------------------------------
 
-    m_webView->setHtml(
-        html,
-        QUrl("https://cdn.jsdelivr.net/npm/aladin-lite@3.9.4/")
+    m_webView->setUrl(
+        QUrl("qrc:/web/map.html")
         );
 }

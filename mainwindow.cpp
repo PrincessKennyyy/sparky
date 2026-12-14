@@ -1,6 +1,6 @@
-
 #include "mainwindow.h"
 #include "map/skymapwidget.h"
+#include "map/services/objectresolver.h"
 
 #include <QFrame>
 #include <QHBoxLayout>
@@ -10,6 +10,7 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QVBoxLayout>
+#include <QString>
 
 // Создание текстовых элементов интерфейса
 namespace
@@ -322,6 +323,12 @@ MainWindow::MainWindow(QWidget *parent)
     mapLayout->addWidget(skyMap, 1);
 
     // -------------------------------------------------
+    // Object Resolver
+    // -------------------------------------------------
+
+    auto *objectResolver = new ObjectResolver(this);
+
+    // -------------------------------------------------
     // Правая панель Object Inspector
     // -------------------------------------------------
 
@@ -342,12 +349,34 @@ MainWindow::MainWindow(QWidget *parent)
     rightLayout->addWidget(
         createLabel("SELECTED OBJECT", "sectionTitle"));
 
-    rightLayout->addWidget(
-        createInfoCard(
-            "Nothing selected",
-            "Select an object on the sky viewer or search "
-            "for a target to inspect its scientific data."
-            ));
+    // -------------------------------------------------
+    // Выбранный объект
+    // -------------------------------------------------
+
+    auto *selectedObjectCard = new QFrame;
+    selectedObjectCard->setObjectName("infoCard");
+
+    auto *selectedObjectLayout =
+        new QVBoxLayout(selectedObjectCard);
+
+    selectedObjectLayout->setContentsMargins(12, 12, 12, 12);
+    selectedObjectLayout->setSpacing(6);
+
+    auto *selectedObjectNameLabel =
+        createLabel("Nothing selected", "cardTitle");
+
+    auto *selectedObjectCoordinatesLabel =
+        createLabel(
+            "Click the sky map to inspect a coordinate.",
+            "mutedLabel"
+            );
+
+    selectedObjectCoordinatesLabel->setWordWrap(true);
+
+    selectedObjectLayout->addWidget(selectedObjectNameLabel);
+    selectedObjectLayout->addWidget(selectedObjectCoordinatesLabel);
+
+    rightLayout->addWidget(selectedObjectCard);
 
     rightLayout->addSpacing(8);
 
@@ -435,6 +464,271 @@ MainWindow::MainWindow(QWidget *parent)
         &QLineEdit::returnPressed,
         this,
         submitSearch
+        );
+
+    // -------------------------------------------------
+    // Связь карты с Object Inspector
+    // -------------------------------------------------
+
+    connect(
+        skyMap,
+        &SkyMapWidget::webChannelReady,
+        this,
+        [this]() {
+            statusBar()->showMessage(
+                "Qt WebChannel connected",
+                5000
+                );
+        }
+        );
+
+    connect(
+        skyMap,
+        &SkyMapWidget::mapInitialized,
+        this,
+        [this]() {
+            statusBar()->showMessage(
+                "Aladin Lite initialized · WebChannel connected",
+                5000
+                );
+        }
+        );
+
+    // Выбрана произвольная точка небесной сферы
+
+    connect(
+        skyMap,
+        &SkyMapWidget::skyPositionSelected,
+        this,
+        [this, selectedObjectNameLabel,
+         selectedObjectCoordinatesLabel](double ra, double dec) {
+
+            selectedObjectNameLabel->setText("Sky position");
+
+            selectedObjectCoordinatesLabel->setText(
+                QString("RA: %1°\nDec: %2°")
+                    .arg(ra, 0, 'f', 6)
+                    .arg(dec, 0, 'f', 6)
+                );
+
+            statusBar()->showMessage(
+                "Sky coordinates received from Aladin Lite",
+                4000
+                );
+        }
+        );
+
+    // Выбран объект из каталога
+
+    connect(
+        skyMap,
+        &SkyMapWidget::catalogObjectSelected,
+        this,
+        [this, selectedObjectNameLabel,
+         selectedObjectCoordinatesLabel](
+            const QString &name,
+            double ra,
+            double dec
+            ) {
+
+            selectedObjectNameLabel->setText(name);
+
+            selectedObjectCoordinatesLabel->setText(
+                QString("RA: %1°\nDec: %2°")
+                    .arg(ra, 0, 'f', 6)
+                    .arg(dec, 0, 'f', 6)
+                );
+
+            statusBar()->showMessage(
+                "Catalog object selected: " + name,
+                5000
+                );
+        }
+        );
+
+
+    // -------------------------------------------------
+    // SIMBAD Object Resolver
+    // -------------------------------------------------
+
+    // Передаём координаты карты в сервис поиска
+
+    connect(
+        skyMap,
+        &SkyMapWidget::skyPositionWithFovSelected,
+        objectResolver,
+        [objectResolver](
+            double ra,
+            double dec,
+            double fovWidth,
+            double fovHeight,
+            int viewWidth,
+            int viewHeight
+            ) {
+
+            objectResolver->resolve(
+                ra,
+                dec,
+                fovWidth,
+                fovHeight,
+                viewWidth,
+                viewHeight
+                );
+        }
+        );
+
+    // Поиск начался
+
+    connect(
+        objectResolver,
+        &ObjectResolver::lookupStarted,
+        this,
+        [this,
+         selectedObjectNameLabel,
+         selectedObjectCoordinatesLabel]
+        (
+            double ra,
+            double dec,
+            double searchRadiusDegrees
+            ) {
+
+            const double radiusArcmin =
+                searchRadiusDegrees * 60.0;
+
+            const QString radiusText =
+                QString("%1 arcmin")
+                    .arg(radiusArcmin, 0, 'f', 2);
+
+            selectedObjectNameLabel->setText(
+                "Searching SIMBAD..."
+                );
+
+            selectedObjectCoordinatesLabel->setText(
+                QString(
+                    "RA: %1°\n"
+                    "Dec: %2°\n"
+                    "Search radius: %3"
+                    )
+                    .arg(ra, 0, 'f', 6)
+                    .arg(dec, 0, 'f', 6)
+                    .arg(radiusText)
+                );
+
+            statusBar()->showMessage(
+                "Searching SIMBAD · Radius: " + radiusText
+                );
+        }
+        );
+
+    // Объект найден
+
+    connect(
+        objectResolver,
+        &ObjectResolver::objectFound,
+        this,
+        [this,
+         selectedObjectNameLabel,
+         selectedObjectCoordinatesLabel]
+        (
+            const QString &name,
+            double ra,
+            double dec,
+            const QString &objectType,
+            const QString &source
+            ) {
+
+            selectedObjectNameLabel->setText(name);
+
+            selectedObjectCoordinatesLabel->setText(
+                QString(
+                    "SIMBAD type: %1\n"
+                    "RA: %2°\n"
+                    "Dec: %3°\n"
+                    "Source: %4"
+                    )
+                    .arg(
+                        objectType.isEmpty()
+                            ? QStringLiteral("Unknown")
+                            : objectType
+                        )
+                    .arg(ra, 0, 'f', 6)
+                    .arg(dec, 0, 'f', 6)
+                    .arg(source)
+                );
+
+            statusBar()->showMessage(
+                "SIMBAD object found: " + name,
+                6000
+                );
+        }
+        );
+
+    // Совпадений нет
+
+    connect(
+        objectResolver,
+        &ObjectResolver::objectNotFound,
+        this,
+        [this,
+         selectedObjectNameLabel,
+         selectedObjectCoordinatesLabel]
+        (
+            double ra,
+            double dec,
+            double searchRadiusDegrees
+            ) {
+
+            const double radiusArcmin =
+                searchRadiusDegrees * 60.0;
+
+            selectedObjectNameLabel->setText(
+                "No catalog match"
+                );
+
+            selectedObjectCoordinatesLabel->setText(
+                QString(
+                    "RA: %1°\n"
+                    "Dec: %2°\n"
+                    "No SIMBAD object found within %3 arcmin."
+                    )
+                    .arg(ra, 0, 'f', 6)
+                    .arg(dec, 0, 'f', 6)
+                    .arg(radiusArcmin, 0, 'f', 2)
+                );
+
+            statusBar()->showMessage(
+                "No nearby SIMBAD object found.",
+                5000
+                );
+        }
+        );
+
+    // Серверы недоступны или запрос завершился ошибкой
+
+    connect(
+        objectResolver,
+        &ObjectResolver::lookupFailed,
+        this,
+        [this,
+         selectedObjectNameLabel,
+         selectedObjectCoordinatesLabel]
+        (const QString &message) {
+
+            selectedObjectNameLabel->setText(
+                "SIMBAD unavailable"
+                );
+
+            selectedObjectCoordinatesLabel->setText(
+                selectedObjectCoordinatesLabel->text()
+                + "\n\n"
+                + message
+                );
+
+            statusBar()->showMessage(
+                "SIMBAD lookup failed: " + message,
+                8000
+                );
+        }
         );
 }
 

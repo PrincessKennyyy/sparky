@@ -9,11 +9,12 @@ find_package(
         Core
         Widgets
         WebEngineWidgets
+        WebChannel
+        Network
 )
 
 qt_standard_project_setup()
 
-# Обработка Qt Resource Collection файлов (.qrc)
 set(CMAKE_AUTORCC ON)
 
 qt_add_executable(sparky
@@ -25,6 +26,12 @@ qt_add_executable(sparky
 
     map/skymapwidget.cpp
     map/skymapwidget.h
+
+    map/mapbridge.cpp
+    map/mapbridge.h
+
+    map/services/objectresolver.cpp
+    map/services/objectresolver.h
 
     resources/sparky.qrc
 )
@@ -40,6 +47,8 @@ target_link_libraries(sparky
         Qt::Core
         Qt::Widgets
         Qt::WebEngineWidgets
+        Qt6::WebChannel
+        Qt6::Network
 )
 
 install(TARGETS sparky
